@@ -13,6 +13,14 @@ const COMMUNITY_LINKS = {
 let tg = window.Telegram.WebApp;
 tg.expand(); // Expand to full screen
 
+// Calls the API with Telegram's signed initData so the server can verify the user
+function apiFetch(path, options = {}) {
+    return fetch(`${API_URL}${path}`, {
+        ...options,
+        headers: { ...options.headers, Authorization: `tma ${tg.initData}` }
+    });
+}
+
 let userData = null;
 
 // Tasks configuration (NO invite task - referrals are automatic)
@@ -31,7 +39,6 @@ const COIN_PACKS = {
 // Initialize
 async function init() {
     const telegramId = tg.initDataUnsafe?.user?.id;
-    const username = tg.initDataUnsafe?.user?.username;
     
     if (!telegramId) {
         showToast('Please open this app from Telegram');
@@ -43,7 +50,7 @@ async function init() {
     const referrerId = urlParams.get('ref');
     
     // Load user data
-    await loadUserData(telegramId, username, referrerId);
+    await loadUserData(telegramId, referrerId);
     loadTasks();
     loadReferralStats();
     updateReferralLinkDisplay(telegramId);
@@ -55,13 +62,18 @@ async function init() {
     document.getElementById('withdrawBtn').addEventListener('click', () => withdraw(telegramId));
 }
 
-async function loadUserData(telegramId, username, referrerId) {
+async function loadUserData(telegramId, referrerId) {
     try {
-        let url = `${API_URL}/user/${telegramId}?username=${username}`;
-        if (referrerId) url += `&ref=${referrerId}`;
+        let path = `/user/${telegramId}`;
+        if (referrerId) path += `?ref=${encodeURIComponent(referrerId)}`;
         
-        const response = await fetch(url);
-        userData = await response.json();
+        const response = await apiFetch(path);
+        const data = await response.json();
+        if (!response.ok) {
+            showToast(data.error || 'Failed to load data');
+            return;
+        }
+        userData = data;
         
         document.getElementById('balance').textContent = userData.balance || 0;
         document.getElementById('totalEarned').textContent = userData.total_earned || 0;
@@ -76,7 +88,7 @@ async function farm(telegramId) {
     farmBtn.style.pointerEvents = 'none';
     
     try {
-        const response = await fetch(`${API_URL}/farm/${telegramId}`, {
+        const response = await apiFetch(`/farm/${telegramId}`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' }
         });
@@ -149,7 +161,7 @@ function loadTasks() {
                 <h4>${task.name}</h4>
                 <p>Reward: ${task.reward} coins</p>
             </div>
-            <button class="task-button" data-task-id="${task.id}" data-reward="${task.reward}" data-url="${task.url || ''}">
+            <button class="task-button" data-task-id="${task.id}" data-url="${task.url || ''}">
                 Complete
             </button>
         `;
@@ -161,14 +173,13 @@ function loadTasks() {
         btn.addEventListener('click', async (e) => {
             const telegramId = tg.initDataUnsafe?.user?.id;
             const taskId = btn.dataset.taskId;
-            const reward = parseInt(btn.dataset.reward);
             const url = btn.dataset.url;
             
             if (url) {
                 window.open(url, '_blank');
             }
             
-            await completeTask(telegramId, taskId, reward);
+            await completeTask(telegramId, taskId);
             btn.textContent = '✓ Completed';
             btn.classList.add('completed');
             btn.disabled = true;
@@ -176,18 +187,18 @@ function loadTasks() {
     });
 }
 
-async function completeTask(telegramId, taskId, reward) {
+async function completeTask(telegramId, taskId) {
     try {
-        const response = await fetch(`${API_URL}/complete-task/${telegramId}`, {
+        const response = await apiFetch(`/complete-task/${telegramId}`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ taskId, reward })
+            body: JSON.stringify({ taskId })
         });
         
         if (response.ok) {
             const result = await response.json();
             document.getElementById('balance').textContent = result.newBalance;
-            showToast(`+${reward} coins earned!`);
+            showToast(`+${result.reward} coins earned!`);
         } else {
             const error = await response.json();
             showToast(error.error || 'Task already completed');
@@ -201,7 +212,7 @@ async function loadReferralStats() {
     const telegramId = tg.initDataUnsafe?.user?.id;
     
     try {
-        const response = await fetch(`${API_URL}/referrals/${telegramId}`);
+        const response = await apiFetch(`/referrals/${telegramId}`);
         const data = await response.json();
         const referralCountEl = document.getElementById('referralCount');
         if (referralCountEl) {
@@ -244,7 +255,7 @@ async function withdraw(telegramId) {
     }
     
     try {
-        const response = await fetch(`${API_URL}/withdraw/${telegramId}`, {
+        const response = await apiFetch(`/withdraw/${telegramId}`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ amount })
@@ -254,7 +265,7 @@ async function withdraw(telegramId) {
             const result = await response.json();
             showToast(result.message || 'Withdrawal request submitted!');
             document.getElementById('withdrawAmount').value = '';
-            await loadUserData(telegramId, null, null);
+            await loadUserData(telegramId, null);
         } else {
             const error = await response.json();
             showToast(error.error);
@@ -304,7 +315,7 @@ async function purchaseCoins(packId) {
     showToast('Creating invoice...');
     
     try {
-        const response = await fetch(`${API_URL}/create-invoice`, {
+        const response = await apiFetch(`/create-invoice`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -327,7 +338,7 @@ async function purchaseCoins(packId) {
             if (status === 'paid') {
                 showToast(`✅ Purchase successful! +${pack.coins} coins added!`);
                 // Refresh balance
-                loadUserData(telegramId, null, null);
+                loadUserData(telegramId, null);
                 tg.HapticFeedback.notificationOccurred('success');
             } else if (status === 'failed') {
                 showToast('❌ Payment failed. Please try again.');

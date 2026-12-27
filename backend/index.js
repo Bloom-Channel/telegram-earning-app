@@ -1,7 +1,14 @@
 const express = require('express');
 const cors = require('cors');
 const db = require('./database');
+const { requireTelegramUser } = require('./telegramAuth');
 require('dotenv').config();
+
+const BOT_TOKEN = process.env.BOT_TOKEN;
+if (!BOT_TOKEN) {
+    console.error('❌ BOT_TOKEN is missing! The API needs it to verify Telegram users.');
+    process.exit(1);
+}
 
 const app = express();
 app.use(cors());
@@ -9,213 +16,157 @@ app.use(express.json());
 
 const FARM_AMOUNT = 100;
 const COOLDOWN_SECONDS = 300; // 5 minutes
+const MIN_WITHDRAWAL = 5000;
 const WITHDRAWAL_FEE_PERCENT = 10; // 10% platform fee
 const REFERRAL_BONUS = 500; // Coins earned by referrer when friend joins
 
+// Rewards are decided here, never by the client.
+// Keep the IDs and amounts in sync with TASKS in frontend/app.js.
+const TASK_REWARDS = new Map([
+    ['join_channel', 500],
+    ['join_group', 300]
+]);
+
+const requireUser = requireTelegramUser(BOT_TOKEN);
+
 // Get user data (with automatic referral bonus)
-app.get('/api/user/:telegramId', (req, res) => {
+app.get('/api/user/:telegramId', requireUser, (req, res) => {
     const { telegramId } = req.params;
-    const username = req.query.username || 'anonymous';
-    const referrerId = req.query.ref || null; // Get referrer from URL parameter
-    
-    // First, check if user exists
-    db.get('SELECT * FROM users WHERE telegram_id = ?', [telegramId], (err, user) => {
-        if (err) {
-            return res.status(500).json({ error: err.message });
-        }
-        
-        if (!user) {
-            // NEW USER - Check if they came from a referral link
-            if (referrerId && referrerId !== telegramId) {
-                // Verify referrer exists
-                db.get('SELECT telegram_id FROM users WHERE telegram_id = ?', [referrerId], (err, referrer) => {
-                    if (referrer) {
-                        // Award bonus to the referrer
-                        db.run('UPDATE users SET balance = balance + ?, total_earned = total_earned + ? WHERE telegram_id = ?', 
-                            [REFERRAL_BONUS, REFERRAL_BONUS, referrerId], (err) => {
-                            if (!err) {
-                                console.log(`✅ Referrer ${referrerId} earned ${REFERRAL_BONUS} coins for referring ${telegramId}`);
-                            }
-                        });
-                    }
-                    
-                    // Create new user with referrer
-                    db.run('INSERT INTO users (telegram_id, username, referrer_id) VALUES (?, ?, ?)',
-                        [telegramId, username, referrerId], function(err) {
-                        if (err) {
-                            return res.status(500).json({ error: err.message });
-                        }
-                        return res.json({ balance: 0, total_earned: 0, last_farm_time: 0 });
-                    });
-                });
-            } else {
-                // Create user without referrer
-                db.run('INSERT INTO users (telegram_id, username) VALUES (?, ?)',
-                    [telegramId, username], function(err) {
-                    if (err) {
-                        return res.status(500).json({ error: err.message });
-                    }
-                    return res.json({ balance: 0, total_earned: 0, last_farm_time: 0 });
-                });
-            }
-        } else {
-            // Existing user - return their data
-            res.json({
-                balance: user.balance,
-                total_earned: user.total_earned,
-                last_farm_time: user.last_farm_time,
-                referrer_id: user.referrer_id
-            });
-        }
-    });
+    const user = db.getUser(telegramId);
+
+    if (user) {
+        return res.json({
+            balance: user.balance,
+            total_earned: user.total_earned,
+            last_farm_time: user.last_farm_time,
+            referrer_id: user.referrer_id
+        });
+    }
+
+    // NEW USER - only accept a referrer that exists and isn't the user
+    const ref = req.query.ref;
+    const validRef = typeof ref === 'string' && /^\d+$/.test(ref) && ref !== telegramId;
+    const referrer = validRef ? db.getUser(ref) : null;
+
+    db.createUser(telegramId, req.telegramUser.username, referrer ? ref : null);
+
+    if (referrer) {
+        db.updateUser(ref, {
+            balance: referrer.balance + REFERRAL_BONUS,
+            total_earned: referrer.total_earned + REFERRAL_BONUS
+        });
+    }
+
+    res.json({ balance: 0, total_earned: 0, last_farm_time: 0 });
 });
 
 // Farm action - earn coins
-app.post('/api/farm/:telegramId', (req, res) => {
+app.post('/api/farm/:telegramId', requireUser, (req, res) => {
     const { telegramId } = req.params;
-    
-    db.get('SELECT last_farm_time, balance FROM users WHERE telegram_id = ?', [telegramId], (err, user) => {
-        if (err) {
-            return res.status(500).json({ error: err.message });
-        }
-        
-        if (!user) {
-            return res.status(404).json({ error: 'User not found' });
-        }
-        
-        const now = Math.floor(Date.now() / 1000);
-        const timeSinceLastFarm = now - (user.last_farm_time || 0);
-        
-        if (timeSinceLastFarm < COOLDOWN_SECONDS) {
-            const waitTime = COOLDOWN_SECONDS - timeSinceLastFarm;
-            return res.status(400).json({ 
-                error: `Wait ${Math.ceil(waitTime / 60)} minutes`,
-                nextAvailable: user.last_farm_time + COOLDOWN_SECONDS
-            });
-        }
-        
-        const newBalance = user.balance + FARM_AMOUNT;
-        
-        db.run('UPDATE users SET balance = ?, total_earned = total_earned + ?, last_farm_time = ? WHERE telegram_id = ?',
-            [newBalance, FARM_AMOUNT, now, telegramId], function(err) {
-            if (err) {
-                return res.status(500).json({ error: err.message });
-            }
-            
-            res.json({ 
-                success: true, 
-                earned: FARM_AMOUNT, 
-                newBalance: newBalance,
-                nextAvailable: now + COOLDOWN_SECONDS
-            });
+    const user = db.getUser(telegramId);
+
+    if (!user) {
+        return res.status(404).json({ error: 'User not found' });
+    }
+
+    const now = Math.floor(Date.now() / 1000);
+    const waitTime = user.last_farm_time + COOLDOWN_SECONDS - now;
+
+    if (waitTime > 0) {
+        return res.status(400).json({
+            error: `Wait ${Math.ceil(waitTime / 60)} minutes`,
+            nextAvailable: user.last_farm_time + COOLDOWN_SECONDS
         });
+    }
+
+    const newBalance = user.balance + FARM_AMOUNT;
+    db.updateUser(telegramId, {
+        balance: newBalance,
+        total_earned: user.total_earned + FARM_AMOUNT,
+        last_farm_time: now
+    });
+
+    res.json({
+        success: true,
+        earned: FARM_AMOUNT,
+        newBalance,
+        nextAvailable: now + COOLDOWN_SECONDS
     });
 });
 
 // Complete a task
-app.post('/api/complete-task/:telegramId', (req, res) => {
+app.post('/api/complete-task/:telegramId', requireUser, (req, res) => {
     const { telegramId } = req.params;
-    const { taskId, reward } = req.body;
-    
-    // Check if task already completed
-    db.get('SELECT * FROM completed_tasks WHERE telegram_id = ? AND task_id = ?', 
-        [telegramId, taskId], (err, existing) => {
-        
-        if (err) {
-            return res.status(500).json({ error: err.message });
-        }
-        
-        if (existing) {
-            return res.status(400).json({ error: 'Task already completed' });
-        }
-        
-        // Get current user balance
-        db.get('SELECT balance FROM users WHERE telegram_id = ?', [telegramId], (err, user) => {
-            if (err || !user) {
-                return res.status(500).json({ error: 'User not found' });
-            }
-            
-            const newBalance = user.balance + reward;
-            
-            // Record completion and add reward
-            db.run('BEGIN TRANSACTION');
-            db.run('INSERT INTO completed_tasks (telegram_id, task_id, completed_at) VALUES (?, ?, ?)',
-                [telegramId, taskId, Math.floor(Date.now() / 1000)]);
-            db.run('UPDATE users SET balance = ?, total_earned = total_earned + ? WHERE telegram_id = ?',
-                [newBalance, reward, telegramId]);
-            db.run('COMMIT');
-            
-            res.json({ success: true, reward, newBalance: newBalance });
-        });
+    const { taskId } = req.body;
+    const reward = TASK_REWARDS.get(taskId);
+
+    if (reward === undefined) {
+        return res.status(400).json({ error: 'Unknown task' });
+    }
+
+    const user = db.getUser(telegramId);
+    if (!user) {
+        return res.status(404).json({ error: 'User not found' });
+    }
+
+    if (db.isTaskCompleted(telegramId, taskId)) {
+        return res.status(400).json({ error: 'Task already completed' });
+    }
+
+    const newBalance = user.balance + reward;
+    db.completeTask(telegramId, taskId, Math.floor(Date.now() / 1000));
+    db.updateUser(telegramId, {
+        balance: newBalance,
+        total_earned: user.total_earned + reward
     });
+
+    res.json({ success: true, reward, newBalance });
 });
 
 // Request withdrawal with fee
-app.post('/api/withdraw/:telegramId', (req, res) => {
+app.post('/api/withdraw/:telegramId', requireUser, (req, res) => {
     const { telegramId } = req.params;
     const { amount } = req.body;
-    const MIN_WITHDRAWAL = 5000;
-    
+
+    if (!Number.isSafeInteger(amount)) {
+        return res.status(400).json({ error: 'Invalid amount' });
+    }
     if (amount < MIN_WITHDRAWAL) {
         return res.status(400).json({ error: `Minimum withdrawal is ${MIN_WITHDRAWAL} coins` });
     }
-    
-    db.get('SELECT balance FROM users WHERE telegram_id = ?', [telegramId], (err, user) => {
-        if (err) {
-            return res.status(500).json({ error: err.message });
-        }
-        
-        if (!user) {
-            return res.status(404).json({ error: 'User not found' });
-        }
-        
-        if (user.balance < amount) {
-            return res.status(400).json({ error: 'Insufficient balance' });
-        }
-        
-        // Calculate fee
-        const fee = Math.floor(amount * WITHDRAWAL_FEE_PERCENT / 100);
-        const userAmount = amount - fee;
-        
-        db.run('BEGIN TRANSACTION');
-        db.run('UPDATE users SET balance = balance - ? WHERE telegram_id = ?', [amount, telegramId]);
-        db.run('INSERT INTO withdrawals (telegram_id, amount, fee, status) VALUES (?, ?, ?, ?)',
-            [telegramId, userAmount, fee, 'pending']);
-        db.run('COMMIT');
-        
-        res.json({ 
-            success: true, 
-            message: `Withdrawal request submitted! Fee: ${fee} coins (${WITHDRAWAL_FEE_PERCENT}%)`,
-            requestedAmount: userAmount,
-            fee: fee
-        });
+
+    const user = db.getUser(telegramId);
+    if (!user) {
+        return res.status(404).json({ error: 'User not found' });
+    }
+    if (user.balance < amount) {
+        return res.status(400).json({ error: 'Insufficient balance' });
+    }
+
+    const fee = Math.floor(amount * WITHDRAWAL_FEE_PERCENT / 100);
+    const userAmount = amount - fee;
+
+    db.updateUser(telegramId, { balance: user.balance - amount });
+    db.addWithdrawal(telegramId, userAmount, fee);
+
+    res.json({
+        success: true,
+        message: `Withdrawal request submitted! Fee: ${fee} coins (${WITHDRAWAL_FEE_PERCENT}%)`,
+        requestedAmount: userAmount,
+        fee
     });
 });
 
 // Get referral stats
-app.get('/api/referrals/:telegramId', (req, res) => {
-    const { telegramId } = req.params;
-    
-    db.all('SELECT telegram_id, username, total_earned FROM users WHERE referrer_id = ? ORDER BY created_at DESC',
-        [telegramId], (err, referrals) => {
-        if (err) {
-            return res.status(500).json({ error: err.message });
-        }
-        res.json({ count: referrals.length, referrals });
-    });
+app.get('/api/referrals/:telegramId', requireUser, (req, res) => {
+    const referrals = db.getReferrals(req.params.telegramId);
+    res.json({ count: referrals.length, referrals });
 });
 
-// Check if task is completed (for invite task verification)
-app.get('/api/check-task/:telegramId/:taskId', (req, res) => {
+// Check if task is completed
+app.get('/api/check-task/:telegramId/:taskId', requireUser, (req, res) => {
     const { telegramId, taskId } = req.params;
-    
-    db.get('SELECT * FROM completed_tasks WHERE telegram_id = ? AND task_id = ?',
-        [telegramId, taskId], (err, result) => {
-        if (err) {
-            return res.status(500).json({ error: err.message });
-        }
-        res.json({ completed: !!result });
-    });
+    res.json({ completed: db.isTaskCompleted(telegramId, taskId) });
 });
 
 // Health check endpoint
